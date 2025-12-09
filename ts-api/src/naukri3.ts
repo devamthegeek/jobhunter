@@ -18,33 +18,31 @@ let SEARCH_URLS: string[] = [];
 async function humanScrollAndMove(page: Page) {
   try {
     const viewport = page.viewportSize() || { width: 1366, height: 768 };
-    console.log(
-      `[DEBUG] Starting human scroll, viewport: ${viewport.width}x${viewport.height}`
-    );
-
-    // A few gentle scroll + mouse wiggles
     for (let i = 0; i < 5; i++) {
       const randX = 50 + Math.floor(Math.random() * (viewport.width - 100));
       const randY = 100 + Math.floor(Math.random() * (viewport.height - 200));
 
-      console.log(
-        `[DEBUG] Move ${i + 1}/5: Moving mouse to (${randX}, ${randY})`
-      );
       await page.mouse.move(randX, randY, { steps: 15 });
       await page.waitForTimeout(500 + Math.random() * 500);
 
-      console.log(`[DEBUG] Scrolling down...`);
       await page.mouse.wheel(0, viewport.height * 0.6);
       await page.waitForTimeout(800 + Math.random() * 700);
     }
 
-    // Pause at the "bottom" a bit
-    console.log(`[DEBUG] Final pause at bottom...`);
     await page.waitForTimeout(2000 + Math.random() * 2000);
-    console.log(`[DEBUG] Human scroll completed`);
   } catch (error) {
     console.error(`[ERROR] Failed during human scroll:`, error);
     throw error;
+  }
+}
+
+async function processedTenPages() {
+  processedPages += 1;
+  if (processedPages % 10 === 0) {
+    console.log(`   🚦 Processed pages so far: ${processedPages}`);
+    console.log(`   💤 Sleeping for 60 seconds to avoid rate limiting...`);
+    await sleep(60000);
+    console.log(`   ✓ Sleep completed, resuming...`);
   }
 }
 
@@ -80,6 +78,7 @@ type firstPageResponse = {
 async function processFirstPage(page: Page, baseUrl: string) {
   return new Promise<firstPageResponse>(async (resolve, reject) => {
     try {
+      await processedTenPages();
       const page1Url = buildPageUrl(baseUrl, 1);
       console.log("SLEEPING 2 Seconds First");
       await sleep(2000);
@@ -141,8 +140,8 @@ async function processRemainingPages(
       for (let pageNumber = 2; pageNumber <= totalPages; pageNumber++) {
         const pageUrl = buildPageUrl(baseUrl, pageNumber);
 
-        console.log("Sleeping 15 seconds first");
-        await sleep(15000);
+        console.log("Sleeping 5 seconds first");
+        await sleep(5000);
 
         console.log(`[${label}] Opening page ${pageNumber}: ${pageUrl}`);
 
@@ -157,12 +156,6 @@ async function processRemainingPages(
             );
 
             await savePageData(data, pageUrl, label);
-            console.log(
-              `[${label}] Starting human-like scrolling for page ${pageNumber}...`
-            );
-            console.log(
-              `[${label}] Human scroll completed for page ${pageNumber}`
-            );
           } catch (error) {
             console.log(
               `[ERROR] processing response for page ${pageNumber}:`,
@@ -175,7 +168,15 @@ async function processRemainingPages(
         try {
           await page.goto(pageUrl, { waitUntil: "networkidle" });
           console.log(`[${label}] Page ${pageNumber} loaded successfully`);
+          console.log(
+            `[${label}] Starting human-like scrolling for page ${pageNumber}...`
+          );
           await humanScrollAndMove(page);
+          console.log(
+            `[${label}] Human scroll completed for page ${pageNumber}`
+          );
+
+          await processedTenPages();
         } catch (gotoError) {
           console.error(
             `[ERROR] Failed to navigate to page ${pageNumber} (${pageUrl}):`,
@@ -253,13 +254,6 @@ async function savePageData(data: any, pageUrl: string, label: string) {
     throw writeError;
   }
 
-  processedPages += 1;
-  if (processedPages % 10 === 0) {
-    console.log(`   🚦 Processed pages so far: ${processedPages}`);
-    console.log(`   💤 Sleeping for 60 seconds to avoid rate limiting...`);
-    await sleep(60000);
-    console.log(`   ✓ Sleep completed, resuming...`);
-  }
   console.log(
     `   💾 Saved ${fileName} (jobsOnPage=${data.jobDetails?.length ?? 0})`
   );
