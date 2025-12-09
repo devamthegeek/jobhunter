@@ -1,97 +1,311 @@
-import { chromium } from "playwright";
-import * as fs from "fs";
-import * as path from "path";
+import { chromium, Page } from "playwright";
 
-const TARGET_API_SUBSTRING = "/jobapi/v3/search"; // example
-const OUTPUT_FILE = path.join("data", "output", "naukri_jobs.ndjson");
+import {
+  buildNaukriUrls,
+  buildPageUrl,
+  savePageData,
+  sleep,
+} from "./naukri_utils";
 
-// Small helper: append one line of NDJSON
-function appendRecord(record: unknown) {
-  return new Promise<void>((resolve, reject) => {
-    const line = JSON.stringify(record) + "\n";
-    fs.appendFile(OUTPUT_FILE, line, (err) => {
-      if (err) return reject(err);
-      resolve();
-    });
+const TARGET_API_SUBSTRING = "/jobapi/v3/search";
+
+let processedPages = 0;
+
+let SEARCH_URLS: string[] = [];
+
+async function humanScrollAndMove(page: Page) {
+  try {
+    const viewport = page.viewportSize() || { width: 1366, height: 768 };
+    for (let i = 0; i < 5; i++) {
+      const randX = 50 + Math.floor(Math.random() * (viewport.width - 100));
+      const randY = 100 + Math.floor(Math.random() * (viewport.height - 200));
+
+      await page.mouse.move(randX, randY, { steps: 15 });
+      await page.waitForTimeout(500 + Math.random() * 500);
+
+      await page.mouse.wheel(0, viewport.height * 0.6);
+      await page.waitForTimeout(800 + Math.random() * 700);
+    }
+
+    await page.waitForTimeout(2000 + Math.random() * 2000);
+  } catch (error) {
+    console.error(`[ERROR] Failed during human scroll:`, error);
+    throw error;
+  }
+}
+
+async function processForRateLimiting() {
+  processedPages += 1;
+  if (processedPages % 10 === 0) {
+    console.log(`   🚦 Processed pages so far: ${processedPages}`);
+    console.log(`   💤 Sleeping for 60 seconds to avoid rate limiting...`);
+    await sleep(60000);
+    console.log(`   ✓ Sleep completed, resuming...`);
+  }
+}
+
+async function checkData(response: any) {
+  const url = response.url();
+
+  if (!url.includes(TARGET_API_SUBSTRING)) {
+    return; // not our target API
+  }
+
+  const status = response.status();
+  const req = response.request();
+  const method = req.method();
+
+  const headers = response.headers();
+  const contentType = headers["content-type"] || headers["Content-Type"] || "";
+
+  // Only handle JSON responses
+  if (!contentType.includes("application/json")) {
+    return;
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!data) return;
+  return { url, status, method, data };
+}
+
+type firstPageResponse = {
+  noOfJobs?: number;
+  noOfJobsOnPage?: number;
+  data?: any;
+};
+async function processFirstPage(page: Page, baseUrl: string) {
+  return new Promise<firstPageResponse>(async (resolve, reject) => {
+    try {
+      await processForRateLimiting();
+      const page1Url = buildPageUrl(baseUrl, 1);
+      console.log("SLEEPING 2 Seconds First");
+      await sleep(2000);
+
+      console.log(`Opening first page: ${page1Url}`);
+
+      page.on("response", async (response) => {
+        try {
+          const result = await checkData(response);
+          if (!result) return;
+
+          const { url, status, method, data } = result;
+          const firstData = data;
+          if (!firstData) {
+            throw new Error("No data received for page 1");
+          }
+
+          const noOfJobs: number =
+            firstData.noOfJobs ?? firstData.noOfJobsOnPage ?? 0;
+          console.log(
+            `[CAPTURED] First page API response: ${method} ${status} ${url}`
+          );
+          resolve({
+            noOfJobs: noOfJobs,
+            noOfJobsOnPage: firstData.noOfJobsOnPage,
+            data: firstData,
+          });
+        } catch (err) {
+          console.error("[ERROR processing response]", err);
+          return;
+        }
+      });
+
+      try {
+        await page.goto(page1Url, { waitUntil: "networkidle" });
+        console.log(`Page 1 loaded successfully`);
+      } catch (gotoError) {
+        console.error(
+          `[ERROR] Failed to navigate to page 1 (${page1Url}):`,
+          gotoError
+        );
+        reject(gotoError);
+      }
+    } catch (error) {
+      console.error("[ERROR in processFirstPage]", error);
+      reject(error);
+    }
   });
 }
 
-async function main() {
-  // Ensure output dir exists
-  fs.mkdirSync(path.dirname(OUTPUT_FILE), { recursive: true });
-
-  console.log("Launching browser...");
-  const browser = await chromium.launch({
-    headless: false, // you want to SEE and use the browser
-  });
-
-  const context = await browser.newContext({
-    viewport: { width: 1366, height: 768 },
-    userAgent:
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    locale: "en-IN",
-    extraHTTPHeaders: {
-      "Accept-Language": "en-IN,en;q=0.9",
-    },
-  });
-
-  const page = await context.newPage();
-
-  // Listen to ALL responses and filter only the target API
-  page.on("response", async (response) => {
+async function processRemainingPages(
+  totalPages: number,
+  page: Page,
+  baseUrl: string,
+  label: string
+) {
+  return new Promise<void>(async (resolve, reject) => {
     try {
-      const url = response.url();
+      for (let pageNumber = 2; pageNumber <= totalPages; pageNumber++) {
+        const pageUrl = buildPageUrl(baseUrl, pageNumber);
 
-      if (!url.includes(TARGET_API_SUBSTRING)) {
-        return; // not our target API
+        console.log("Sleeping 5 seconds first");
+        await sleep(5000);
+
+        console.log(`[${label}] Opening page ${pageNumber}: ${pageUrl}`);
+
+        page.on("response", async (response) => {
+          try {
+            const result = await checkData(response);
+            if (!result) return;
+
+            const { url, status, method, data } = result;
+            console.log(
+              `[CAPTURED] page-${pageNumber} API response: ${method} ${status} ${url}`
+            );
+
+            await savePageData(data, pageUrl, label);
+          } catch (error) {
+            console.log(
+              `[ERROR] processing response for page ${pageNumber}:`,
+              error
+            );
+            return;
+          }
+        });
+
+        try {
+          await page.goto(pageUrl, { waitUntil: "networkidle" });
+          console.log(`[${label}] Page ${pageNumber} loaded successfully`);
+          console.log(
+            `[${label}] Starting human-like scrolling for page ${pageNumber}...`
+          );
+          await humanScrollAndMove(page);
+          console.log(
+            `[${label}] Human scroll completed for page ${pageNumber}`
+          );
+
+          await processForRateLimiting();
+        } catch (gotoError) {
+          console.error(
+            `[ERROR] Failed to navigate to page ${pageNumber} (${pageUrl}):`,
+            gotoError
+          );
+          throw gotoError;
+        }
       }
 
-      const status = response.status();
-      const req = response.request();
-      const method = req.method();
-
-      const headers = response.headers();
-      const contentType =
-        headers["content-type"] || headers["Content-Type"] || "";
-
-      // Only handle JSON responses
-      if (!contentType.includes("application/json")) {
-        return;
-      }
-
-      const data = await response.json().catch(() => null);
-      if (!data) return;
-
-      const record = {
-        ts: new Date().toISOString(),
-        method,
-        status,
-        url,
-        data,
-      };
-
-      await appendRecord(record);
-      console.log("[CAPTURED]", method, status, url);
-    } catch (err) {
-      console.error("[ERROR processing response]", err);
+      resolve();
+    } catch (error) {
+      console.error("[ERROR in processRemainingPages]", error);
+      reject(error);
     }
   });
+}
 
-  console.log("Opening Naukri...");
-  await page.goto("https://www.naukri.com/", {
-    waitUntil: "networkidle",
-  });
+// Run one search (for one city URL): detect total pages, then loop
+async function runSearchForBaseUrl(page: Page, baseUrl: string, label: string) {
+  try {
+    console.log(`\n===== [${label}] Base URL: ${baseUrl} =====`);
 
-  console.log("✅ Browser is ready.");
-  console.log("👉 Log in to Naukri in the open window as you normally do.");
-  console.log("👉 Then do your job searches / open job pages.");
-  console.log(
-    "📁 Every time the target API is called, its JSON will be appended to:"
-  );
-  console.log("    ", OUTPUT_FILE);
-  console.log(
-    "ℹ️ Leave this script running while you browse. Press Ctrl+C to stop when done."
-  );
+    const {
+      noOfJobs,
+      noOfJobsOnPage,
+      data: firstData,
+    } = await processFirstPage(page, baseUrl);
+
+    const jobsPerPage = noOfJobsOnPage || 20;
+    const totalPages = Math.max(1, Math.ceil((noOfJobs ?? 21) / jobsPerPage));
+
+    console.log(
+      `[${label}] noOfJobs=${noOfJobs}, jobsPerPage=${jobsPerPage}, totalPages=${totalPages}`
+    );
+
+    // Save page 1
+    await savePageData(firstData, buildPageUrl(baseUrl, 1), label);
+
+    // Scroll like a human
+    console.log(`[${label}] Starting human-like scrolling...`);
+    await humanScrollAndMove(page);
+    console.log(`[${label}] Human scroll completed`);
+
+    // 2. Subsequent pages
+    await sleep(5000);
+    await processRemainingPages(totalPages, page, baseUrl, label);
+  } catch (error) {
+    console.error(`[ERROR] Failed during search for ${label}:`, error);
+    throw error;
+  }
+}
+
+async function startNaukriSearch(page: any) {
+  // Step 3: Build search URLs
+  console.log("\n🔗 Step 3: Building search URLs...");
+  try {
+    SEARCH_URLS = buildNaukriUrls();
+    console.log("[✓] URLs built successfully");
+    console.log("Naukri URLs to visit:", SEARCH_URLS);
+  } catch (error) {
+    console.error("[ERROR] Failed to build URLs:", error);
+    throw error;
+  }
+
+  // Step 4: Process each URL
+  console.log("\n🔄 Step 4: Processing search URLs...");
+  for (let i = 0; i < SEARCH_URLS.length; i++) {
+    const baseUrl = SEARCH_URLS[i];
+    const label = `search_${i + 1}`;
+    console.log(`\n[${i + 1}/${SEARCH_URLS.length}] Starting ${label}...`);
+    try {
+      await runSearchForBaseUrl(page, baseUrl, label);
+      await sleep(30000);
+    } catch (error) {
+      console.error(`[ERROR] Failed to process ${label}:`, error);
+      // Continue to next URL instead of crashing
+      continue;
+    }
+  }
+
+  await sleep(30000);
+}
+
+// --- main ---
+
+async function main() {
+  try {
+    console.log("🚀 Launching browser...");
+    const browser = await chromium.launch({
+      headless: false, // visible browser; looks like a normal user
+    });
+    console.log("[DEBUG] Browser launched successfully");
+
+    const context = await browser.newContext({
+      viewport: { width: 1366, height: 768 },
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      locale: "en-IN",
+      extraHTTPHeaders: {
+        "Accept-Language": "en-IN,en;q=0.9",
+      },
+    });
+    console.log("[DEBUG] Browser context created");
+
+    const page = await context.newPage();
+    console.log("[DEBUG] New page created");
+
+    // Step 1: Launch naukri.com first
+    console.log("\n📍 Step 1: Launching naukri.com...");
+    try {
+      await page.goto("https://www.naukri.com", { waitUntil: "networkidle" });
+      console.log("[✓] Successfully loaded naukri.com");
+    } catch (error) {
+      console.error("[ERROR] Failed to load naukri.com:", error);
+      throw error;
+    }
+
+    // Step 2: Wait for 5 seconds
+    console.log("\n⏳ Step 2: Waiting 5 seconds before building URLs...");
+    await sleep(5000);
+    console.log("[✓] 5-second wait completed");
+
+    await startNaukriSearch(page);
+
+    console.log("\n🎉 All search URLs processed. Check JSON files");
+    // You can keep browser open if you want; or close:
+    await browser.close();
+  } catch (error) {
+    console.error("[ERROR] Fatal error in main():", error);
+    process.exit(1);
+  }
 }
 
 main().catch((err) => {
