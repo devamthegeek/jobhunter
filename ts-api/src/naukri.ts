@@ -5,7 +5,7 @@ import {
   buildPageUrl,
   savePageData,
   sleep,
-} from "./naukri_utils";
+} from "./apis/naukri_utils";
 
 const TARGET_API_SUBSTRING = "/jobapi/v3/search";
 

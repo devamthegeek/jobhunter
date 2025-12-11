@@ -4,3 +4,4 @@ dist
 extracted_info
 output
 processed
+.env

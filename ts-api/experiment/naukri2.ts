@@ -1,7 +1,7 @@
 import { chromium, Page } from "playwright";
 import * as fs from "fs";
 import * as path from "path";
-import { buildNaukriUrls } from "../src/naukri_utils";
+import { buildNaukriUrls } from "../src/apis/naukri_utils";
 
 // 1) ALL SEARCH URLS YOU WANT TO VISIT (FILL THESE)
 const SEARCH_URLS: string[] = buildNaukriUrls();
